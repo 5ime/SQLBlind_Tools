@@ -62,6 +62,10 @@ def infer_trend_truth(current: ProbeObservation, next_probe: ProbeObservation) -
 
 RANGE_OPERATORS = {">", ">=", "<", "<="}
 
+# One byte (0..127) needs ~7 comparisons; sqlmap's `>` probes plus the `!=` confirm
+# land at 6-8 lines per character. Fewer means the log lost lines for that position.
+MIN_BISECTION_STEPS = 6
+
 
 def trend_truth_from_next_range(probes: list[ProbeObservation], index: int) -> bool | None:
     """Truth implied by the next range probe of the same bisection.
@@ -235,6 +239,8 @@ def infer_group_value(
     exact: int | None = None
     excluded: set[int] = set()
     judged: list[tuple[str, int, bool]] = []
+    confirm_candidate: int | None = None
+    range_steps = sum(1 for probe in probes if probe.operator in RANGE_OPERATORS and probe.candidate_int is not None)
 
     for index, probe in enumerate(probes):
         if probe.candidate_int is None:
@@ -250,9 +256,11 @@ def infer_group_value(
         judged.append((probe.operator, value, truth_value))
         if probe.operator in {"!=", "<>"}:
             # sqlmap's confirm probe: `char != X` false ⇒ the character is exactly X.
-            # A true one only means "not X" and is the noisier half of the pair.
+            # A true one only means "not X" and is the noisier half of the pair — but X
+            # is still the value the client's own bisection ended on, see below.
             if truth_value:
                 excluded.add(value)
+                confirm_candidate = value
             else:
                 exact = value
             continue
@@ -263,6 +271,13 @@ def infer_group_value(
 
     if exact is not None:
         return exact, False
+
+    # Only part of this character's bisection is in the log (dropped lines / filtered
+    # pcap). The surviving `>` probes then cannot rebuild the value, and because the
+    # missing requests slept, their delay bleeds into the next surviving timestamp and
+    # fakes a "true". The client's own answer from the confirm probe is the best datum.
+    if confirm_candidate is not None and range_steps < MIN_BISECTION_STEPS:
+        return confirm_candidate, False
 
     if lower_bound is not None and upper_bound is not None:
         if lower_bound > upper_bound:
