@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from statistics import median
 from typing import Callable, Optional
@@ -12,6 +13,8 @@ TruthClassifier = Callable[[ProbeObservation], Optional[bool]]
 TRUTH_TIME_MIN_DELTA = 0.8
 TRUTH_TIME_MULTIPLIER = 2.0
 MIN_CLUSTER_SHARE = 0.05
+
+_COMPARE_TOKEN_RE = re.compile(r"(?:!=|<>|<=|>=|<|>)\{value\}")
 
 
 def response_body_metric(obs: ProbeObservation) -> int | None:
@@ -170,6 +173,33 @@ def build_time_classifier(
     times = [o.request.response_time for o in observations if o.request.response_time is not None]
     if len(times) < 2:
         return None, "", 0.0
+
+    # Preferred path: the payload states its own delay (sleep(3)/pg_sleep(1)/...),
+    # so compare each probe against that instead of a guessed cluster threshold.
+    # This is what makes access logs usable — their only signal is the timestamp gap.
+    delays = [o.delay_seconds for o in observations if o.delay_seconds]
+    if delays:
+        declared = median(delays)
+        threshold = max(0.3, declared * 0.5)
+        slow = sum(1 for value in times if value >= threshold)
+        fast = len(times) - slow
+        if slow >= 2 and fast >= 1:
+            def declared_classifier(observation: ProbeObservation) -> bool | None:
+                elapsed = observation.request.response_time
+                if elapsed is None:
+                    return None
+                delay = observation.delay_seconds or declared
+                return elapsed >= max(0.3, delay * 0.5)
+
+            label = f"响应时延判定(载荷声明延时={declared:g}s, 阈值={threshold:.2f}s)"
+            return declared_classifier, label, 0.9
+        return None, "", 0.0
+
+    if any(o.request.response_time_delta for o in observations):
+        # Log-derived timings are gaps between requests; without a declared sleep
+        # they only say "how far apart the requests were", not true/false.
+        return None, "", 0.0
+
     baseline = median(times)
     peak = max(times)
     if not (peak - baseline >= TRUTH_TIME_MIN_DELTA or peak >= max(baseline * TRUTH_TIME_MULTIPLIER, baseline + 0.5)):
@@ -241,8 +271,18 @@ def build_truth_classifier(observations: list[ProbeObservation]) -> tuple[TruthC
     return None, "顺序/趋势回退", 0.2
 
 
+def grouping_key(observation: ProbeObservation) -> str:
+    """Group key that keeps range probes and their `!=` confirm probe together.
+
+    sqlmap fires `ord(substr(...))>N` probes for the binary search and then a
+    `ord(substr(...))!=X` confirm probe for the same character; the operator must
+    not split them into two targets, otherwise the confirm value is lost.
+    """
+    return _COMPARE_TOKEN_RE.sub("{cmp}{value}", observation.target_key, count=1)
+
+
 def group_by_target(observations: list[ProbeObservation]) -> dict[str, list[ProbeObservation]]:
     grouped: dict[str, list[ProbeObservation]] = defaultdict(list)
     for obs in observations:
-        grouped[obs.target_key].append(obs)
+        grouped[grouping_key(obs)].append(obs)
     return grouped

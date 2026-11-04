@@ -18,6 +18,7 @@ from .report import (
     ANSI_GREEN,
     ANSI_MAGENTA,
     ANSI_RED,
+    ANSI_YELLOW,
 )
 from .solver import analyze_builtin_groups, analyze_custom_regex
 
@@ -75,7 +76,13 @@ def run_cli(config: Config) -> int:
         return 1
 
     print(colorize("[*] 识别到探针数量:", ANSI_MAGENTA), str(len(observations)))
-    analysis_results = analyze_builtin_groups(observations)
+    stats: dict = {}
+    analysis_results = analyze_builtin_groups(observations, stats)
+    if stats.get("no_signal"):
+        print(
+            colorize("[!] 跳过目标:", ANSI_YELLOW),
+            f"{stats['no_signal']} 个（状态码/长度/正文/时延均无区分度，无从判定真假）",
+        )
     if not analysis_results:
         print(colorize("[!] 已识别探针，但未能恢复有效结果。", ANSI_RED))
         return 1

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import datetime
 import hashlib
 import io
 import re
@@ -27,6 +28,21 @@ ACCESS_LOG_RE = re.compile(
     r'"([A-Z]+) ((?:[^"\\]|\\.)*) HTTP/[0-9.]+"\s+(\d{3})\s+(\d+|-)'
 )
 
+# Bracketed request time: Apache/Nginx `[$time_local]`, werkzeug `[14/Aug/2025 20:09:35]`.
+ACCESS_TS_RE = re.compile(r"\[([^\[\]]{6,48})\]")
+CLIENT_RE = re.compile(r"^(\S+)\s")
+# `14/Aug/2025:20:09:35 +0800`, `14/Aug/2025 20:09:35`, `2025-08-14T20:09:35+08:00`
+CLF_TS_RE = re.compile(
+    r"^(\d{1,2})/([A-Za-z]{3})/(\d{4})[:\s]+(\d{1,2}):(\d{2}):(\d{2})", re.IGNORECASE
+)
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+# Phase boundaries (tool restarts, enumeration pauses) are bigger than any blind delay we
+# care about; keep them out of the timing signal instead of clipping them to a max value.
+MAX_LOG_DELTA = 30.0
+
 
 def parse_tshark_int(value: str) -> int | None:
     value = value.strip()
@@ -39,6 +55,35 @@ def parse_tshark_float(value: str) -> float | None:
         return None
     try:
         return float(value)
+    except ValueError:
+        return None
+
+
+def parse_access_timestamp(raw: str) -> float | None:
+    """Parse an access-log request time into an epoch float.
+
+    Supports the CLF/combined format (`14/Aug/2025:20:09:35 +0800`), the werkzeug
+    dev-server format (`14/Aug/2025 20:09:35`) and ISO timestamps. Month names are
+    matched by hand so a non-English locale cannot break parsing.
+    """
+    text = raw.strip().strip("[]").strip()
+    if not text:
+        return None
+    match = CLF_TS_RE.match(text)
+    if match:
+        day, month_name, year, hour, minute, second = match.groups()
+        month = _MONTHS.get(month_name.lower())
+        if month is None:
+            return None
+        try:
+            stamp = datetime.datetime(
+                int(year), month, int(day), int(hour), int(minute), int(second)
+            )
+        except ValueError:
+            return None
+        return stamp.timestamp()
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
 
@@ -224,6 +269,10 @@ def extract_http_from_access_log(log_file: Path) -> tuple[list[RawRequest], dict
 
     Access logs lack response bodies, so truth classification falls back to
     status code / content-length clusters (common for boolean blinds logged there).
+
+    Time-based blind payloads are the exception: when the log records a request
+    time, the delay between two consecutive requests from the same client is a
+    usable ``sleep`` signal (``time_is_delta`` on the response record).
     """
     request_rows: list[RawRequest] = []
     response_rows: dict[int, RawResponse] = {}
@@ -233,6 +282,7 @@ def extract_http_from_access_log(log_file: Path) -> tuple[list[RawRequest], dict
         raise ToolError(f"无法读取日志: {log_file}") from exc
 
     frame = 1
+    last_seen: dict[str, float] = {}
     for line in text.splitlines():
         match = ACCESS_LOG_RE.search(line)
         if match is None:
@@ -243,6 +293,20 @@ def extract_http_from_access_log(log_file: Path) -> tuple[list[RawRequest], dict
         path = path.replace('\\"', '"')
         status_code = int(status_raw)
         content_length = None if size_raw == "-" else int(size_raw)
+
+        client_match = CLIENT_RE.match(line)
+        client_key = client_match.group(1) if client_match else ""
+        ts_match = ACCESS_TS_RE.search(line)
+        stamp = parse_access_timestamp(ts_match.group(1)) if ts_match else None
+        elapsed = None
+        if stamp is not None:
+            previous = last_seen.get(client_key)
+            last_seen[client_key] = stamp
+            if previous is not None:
+                diff = stamp - previous
+                if 0.0 <= diff <= MAX_LOG_DELTA:
+                    elapsed = diff
+
         req_frame = frame
         resp_frame = frame + 1
         request_rows.append(
@@ -263,7 +327,8 @@ def extract_http_from_access_log(log_file: Path) -> tuple[list[RawRequest], dict
             content_length=content_length,
             content_encoding="",
             body="",
-            response_time=None,
+            response_time=elapsed,
+            time_is_delta=stamp is not None,
         )
         frame += 2
     return request_rows, response_rows
@@ -366,6 +431,7 @@ def normalize_request(
         response_body_length=response_body_length,
         response_fingerprint=response_fingerprint,
         response_body_preview=response_preview,
+        response_time_delta=bool(response and response.time_is_delta),
     )
 
 

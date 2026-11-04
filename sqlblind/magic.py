@@ -5,7 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-FLAG_RE = re.compile(r"(?:flag|ctf|dasctf)(\[[^\]]+\]|\{[^}]+\})", re.IGNORECASE)
+# Flag containers: `flag{...}`, `DASCTF[...]`, and branded prefixes such as
+# `ctfplus{...}` / `ctfshow{...}` / `NSSCTF{...}` (letters around ctf/flag).
+FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]{0,16}(?:flag|ctf)[A-Za-z0-9_]{0,12})"
+    r"(?:\[[^\]\r\n]{1,200}\]|\{[^}\r\n]{1,200}\})",
+    re.IGNORECASE,
+)
 
 # Ordered longest-prefix first where it matters.
 _MAGIC_RULES: tuple[tuple[bytes, str, str], ...] = (

@@ -60,6 +60,26 @@ def infer_trend_truth(current: ProbeObservation, next_probe: ProbeObservation) -
     return None
 
 
+RANGE_OPERATORS = {">", ">=", "<", "<="}
+
+
+def trend_truth_from_next_range(probes: list[ProbeObservation], index: int) -> bool | None:
+    """Truth implied by the next range probe of the same bisection.
+
+    A binary search obeys mid_next > mid ⇔ current comparison was true, so for a
+    coarse (1-second) access log the probe sequence is exact where the timestamp is
+    not: a fast request can land in the next second by pure boundary crossing.
+    """
+    current = probes[index]
+    if current.operator not in RANGE_OPERATORS:
+        return None
+    for following in probes[index + 1 :]:
+        if following.operator not in RANGE_OPERATORS:
+            continue
+        return infer_trend_truth(current, following)
+    return None
+
+
 def choose_numeric_value(
     lower_bound: int | None,
     upper_bound: int | None,
@@ -115,19 +135,22 @@ def infer_equality_by_time(probes: list[ProbeObservation]) -> str | int | None:
 def position_all_false(
     probes: list[ProbeObservation],
     truth_classifier: TruthClassifier | None,
+    prefer_trend: bool = False,
 ) -> bool:
     """True when every probe at this position is classified false (string ended / no match)."""
     if truth_classifier is None or not probes:
         return False
     judged = 0
-    for probe in probes:
-        value = truth_classifier(probe)
+    for index, probe in enumerate(probes):
+        value = trend_truth_from_next_range(probes, index) if prefer_trend else None
+        if value is None:
+            value = truth_classifier(probe)
         if value is None:
             continue
         judged += 1
         if value:
             return False
-    return judged >= max(3, len(probes) // 4)
+    return judged >= max(2, len(probes) // 4)
 
 
 def numeric_to_display(value: int) -> str:
@@ -139,15 +162,63 @@ def numeric_to_display(value: int) -> str:
     return f"\\x{value:02x}"
 
 
+def compare_int(candidate: int, operator: str, value: int) -> bool:
+    if operator == ">":
+        return candidate > value
+    if operator == ">=":
+        return candidate >= value
+    if operator == "<":
+        return candidate < value
+    if operator == "<=":
+        return candidate <= value
+    if operator == "=":
+        return candidate == value
+    if operator in {"!=", "<>"}:
+        return candidate != value
+    return False
+
+
+def resolve_by_agreement(
+    probes: list[ProbeObservation],
+    judged: list[tuple[str, int, bool]],
+    preferred: int | None = None,
+) -> int | None:
+    """Pick the ordinal that agrees with the most judged probes.
+
+    Used only when the bisection bounds contradict each other (single flipped
+    bit in a coarse access log); keeps one bad timestamp from voiding a char.
+    """
+    if not judged:
+        return None
+    scores: dict[int, int] = {}
+    for candidate in range(0, 256):
+        score = 0
+        for operator, value, truth in judged:
+            score += 1 if compare_int(candidate, operator, value) == truth else -1
+        scores[candidate] = score
+    best_score = max(scores.values())
+    if best_score < 2:
+        return None
+
+    winners = [candidate for candidate, score in scores.items() if score == best_score]
+    if preferred is not None:
+        nearest = min(winners, key=lambda candidate: abs(candidate - preferred))
+        if abs(nearest - preferred) <= 1:
+            return nearest
+    # Bisection convention: the higher side of the bracket is the answer.
+    return winners[-1]
+
+
 def infer_group_value(
     probes: list[ProbeObservation],
     truth_classifier: TruthClassifier | None,
+    prefer_trend: bool = False,
 ) -> tuple[str | int | None, bool]:
     """
     Returns (value, all_false).
     all_false means this position has only false probes → string likely ended.
     """
-    if position_all_false(probes, truth_classifier):
+    if position_all_false(probes, truth_classifier, prefer_trend):
         return None, True
 
     time_result = infer_equality_by_time(probes)
@@ -161,25 +232,53 @@ def infer_group_value(
     lower_bound: int | None = None
     upper_bound: int | None = None
     any_truth = False
+    exact: int | None = None
+    excluded: set[int] = set()
+    judged: list[tuple[str, int, bool]] = []
 
     for index, probe in enumerate(probes):
         if probe.candidate_int is None:
             continue
-        truth_value = truth_classifier(probe) if truth_classifier is not None else None
+        truth_value = trend_truth_from_next_range(probes, index) if prefer_trend else None
+        if truth_value is None and truth_classifier is not None:
+            truth_value = truth_classifier(probe)
         if truth_value is None and index + 1 < len(probes):
             truth_value = infer_trend_truth(probe, probes[index + 1])
         if truth_value is None:
             continue
+        value = probe.candidate_int
+        judged.append((probe.operator, value, truth_value))
+        if probe.operator in {"!=", "<>"}:
+            # sqlmap's confirm probe: `char != X` false ⇒ the character is exactly X.
+            # A true one only means "not X" and is the noisier half of the pair.
+            if truth_value:
+                excluded.add(value)
+            else:
+                exact = value
+            continue
         any_truth = any_truth or truth_value
         lower_bound, upper_bound = apply_numeric_constraint(
-            lower_bound, upper_bound, probe.operator, probe.candidate_int, truth_value
+            lower_bound, upper_bound, probe.operator, value, truth_value
         )
 
-    resolved = choose_numeric_value(lower_bound, upper_bound, probes)
-    if resolved is not None:
-        return resolved, False
+    if exact is not None:
+        return exact, False
 
-    return None, False
+    if lower_bound is not None and upper_bound is not None:
+        if lower_bound > upper_bound:
+            # The bisection path itself is contradictory (flipped timestamp); votes will decide.
+            return resolve_by_agreement(probes, judged, lower_bound), False
+        if lower_bound == upper_bound:
+            # A converged bisection outweighs a lone "!= X was true" mismatch.
+            return lower_bound, False
+        candidates = [v for v in range(lower_bound, upper_bound + 1) if v not in excluded]
+        if len(candidates) == 1:
+            return candidates[0], False
+        if len(candidates) == 2 and any(probe.operator in {">", ">="} for probe in probes):
+            return candidates[-1], False
+
+    # Bounds stay too wide: fall back to the value most probes agree on.
+    return resolve_by_agreement(probes, judged, lower_bound), False
 
 
 def detect_shape(text: str) -> str:
@@ -254,6 +353,7 @@ def invert_classifier(classifier: TruthClassifier) -> TruthClassifier:
 def recover_characters(
     position_groups: dict[int, list[ProbeObservation]],
     truth_classifier: TruthClassifier | None,
+    prefer_trend: bool = False,
 ) -> tuple[str, bool]:
     """Return (text, ended_by_all_false)."""
     recovered_characters: list[str] = []
@@ -263,7 +363,7 @@ def recover_characters(
         if ended:
             break
         probes = position_groups[position]
-        recovered, all_false = infer_group_value(probes, truth_classifier)
+        recovered, all_false = infer_group_value(probes, truth_classifier, prefer_trend)
         if all_false:
             if recovered_characters:
                 ended = True
@@ -280,7 +380,21 @@ def recover_characters(
     text = "".join(recovered_characters)
     if ended:
         text = text.rstrip("?")
+    # ASCII('')==0 past the end of the string shows up as a trailing NUL ordinal.
+    while text.endswith("\\x00"):
+        text = text[:-4]
     return text, ended
+
+
+def has_response_signal(observations: list[ProbeObservation]) -> bool:
+    """True when the response side records anything that can distinguish true/false."""
+    for observation in observations:
+        request = observation.request
+        if request.response_fingerprint or request.response_body_preview:
+            return True
+        if request.response_body_length is not None:
+            return True
+    return False
 
 
 def analyze_target(observations: list[ProbeObservation]) -> AnalysisResult:
@@ -290,6 +404,15 @@ def analyze_target(observations: list[ProbeObservation]) -> AnalysisResult:
     result.polarity_confidence = confidence
     result.target_key = observations[0].target_key if observations else ""
     result.observation_count = len(observations)
+
+    # Nothing on the response side can separate true from false (typical for access
+    # logs logged as `200 -` with a plain boolean payload): any "recovered" string
+    # would be an artefact of the fallback heuristic, so report it as unresolved.
+    if truth_classifier is None and not has_response_signal(observations):
+        result.skipped_no_signal = True
+        result.truth_source = "无判定信号"
+        result.notes.append("状态码/长度/正文/时延均无区分度，无法判定真假")
+        return result
 
     position_groups: dict[int, list[ProbeObservation]] = defaultdict(list)
     length_group: list[ProbeObservation] = []
@@ -303,14 +426,19 @@ def analyze_target(observations: list[ProbeObservation]) -> AnalysisResult:
     # Run primary first; only invert when recovery looks weak (big win on long hex dumps).
     primary = (truth_classifier, truth_source, confidence)
     allow_invert = truth_classifier is not None and not truth_source.startswith("响应时延")
+    # Second-resolution access-log timings can be off by one on a fast request, while the
+    # bisection path is exact; let the probe sequence win when timing is that coarse.
+    coarse_timing = truth_source.startswith("响应时延") and any(
+        observation.request.response_time_delta for observation in observations
+    )
 
     def _recover(clf: TruthClassifier | None, src: str, conf: float) -> tuple[tuple[int, int, int, int, int], str, int | None, str, float]:
         inferred_length: int | None = None
         if length_group:
-            inferred, _ = infer_group_value(length_group, clf)
+            inferred, _ = infer_group_value(length_group, clf, coarse_timing)
             if isinstance(inferred, int) and inferred > 0:
                 inferred_length = inferred
-        text, _ended = recover_characters(position_groups, clf)
+        text, _ended = recover_characters(position_groups, clf, coarse_timing)
         if inferred_length is not None and inferred_length > 0 and len(text) > inferred_length:
             text = text[:inferred_length]
         flag_match = FLAG_RE.search(text)
@@ -397,10 +525,16 @@ def _apply_cross_length_hints(results: list[AnalysisResult]) -> None:
         result.inferred_length = length
 
 
-def analyze_builtin_groups(observations: list[ProbeObservation]) -> list[AnalysisResult]:
+def analyze_builtin_groups(
+    observations: list[ProbeObservation],
+    stats: dict | None = None,
+) -> list[AnalysisResult]:
     grouped = group_by_target(observations)
-    results = [analyze_target(group) for group in grouped.values()]
-    results = [r for r in results if r.recovered_text or r.inferred_length is not None]
+    analyzed = [analyze_target(group) for group in grouped.values()]
+    if stats is not None:
+        stats["targets"] = len(analyzed)
+        stats["no_signal"] = sum(1 for r in analyzed if r.skipped_no_signal)
+    results = [r for r in analyzed if r.recovered_text or r.inferred_length is not None]
     _apply_cross_length_hints(results)
     for result in results:
         enrich_recovered_result(result)

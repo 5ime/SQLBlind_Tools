@@ -10,11 +10,24 @@ ORDINAL_FUNCTIONS = r"(?:ascii|ord|unicode)"
 LENGTH_FUNCTIONS = r"(?:length|char_length|len|octet_length)"
 TIME_KEYWORDS = ("sleep(", "benchmark(", "pg_sleep(", "waitfor delay", "dbms_lock.sleep", "heavyquery")
 
+# Comparison operators seen in blind payloads; `!=`/`<>` are the "confirm" probes
+# sqlmap fires after a binary-search character has been found.
+OPERATOR_PATTERN = r"(?P<op>!=|<>|[<>]=?|=)"
+
+# Delays declared by the payload itself, so timing can be judged against them
+# instead of guessing a threshold from the traffic.
+_SLEEP_SECONDS_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"pg_sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)"), "seconds"),
+    (re.compile(r"dbms_lock\.sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)"), "seconds"),
+    (re.compile(r"(?<![\w.])sleep\s*\(\s*(\d+(?:\.\d+)?)\s*\)"), "seconds"),
+    (re.compile(r"waitfor\s+delay\s*'(\d+:\d+:\d+)'"), "hms"),
+)
+
 # ordinal(substr(expr, pos, 1)) op val   OR  ordinal(substr(expr from pos for 1))
 ORDINAL_RE = re.compile(
     rf"(?P<full>{ORDINAL_FUNCTIONS}\s*\(\s*{SUBSTRING_FUNCTIONS}\s*\(\s*(?P<expr>.*?)\s*"
     rf"(?:,\s*(?P<pos>\d+)\s*,\s*(?P<len>\d+)|from\s*(?P<pos2>\d+)\s*for\s*(?P<len2>\d+))\s*\)\s*\)\s*\)*"
-    rf"\s*(?P<op>[<>]=?|=)\s*(?P<val>0x[0-9a-fA-F]+|\d+|'[^']*'|\"[^\"]*\"))",
+    rf"\s*{OPERATOR_PATTERN}\s*(?P<val>0x[0-9a-fA-F]+|\d+|'[^']*'|\"[^\"]*\"))",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -22,7 +35,7 @@ ORDINAL_RE = re.compile(
 CHAR_COMPARE_RE = re.compile(
     rf"(?P<full>{SUBSTRING_FUNCTIONS}\s*\(\s*(?P<expr>.*?)\s*"
     rf"(?:,\s*(?P<pos>\d+)\s*,\s*(?P<len>\d+)|from\s*(?P<pos2>\d+)\s*for\s*(?P<len2>\d+))\s*\)\s*\)*"
-    rf"\s*(?P<op>[<>]=?|=)\s*(?P<val>0x[0-9a-fA-F]+|\d+|'[^']*'|\"[^\"]*\"))",
+    rf"\s*{OPERATOR_PATTERN}\s*(?P<val>0x[0-9a-fA-F]+|\d+|'[^']*'|\"[^\"]*\"))",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -107,7 +120,7 @@ def normalize_target_key(matched_text: str, position: int | None, candidate_raw:
         normalized = re.sub(rf",{position},\d+", ",{pos},1", normalized, count=1)
         normalized = re.sub(rf"from\s*{position}\s*for\s*\d+", "from {pos} for 1", normalized, count=1)
     esc = re.escape(candidate_raw.lower())
-    normalized = re.sub(rf"([<>]=?|=)\s*{esc}", r"\1{value}", normalized, count=1)
+    normalized = re.sub(rf"(!=|<>|[<>]=?|=)\s*{esc}", r"\1{value}", normalized, count=1)
     normalized = re.sub(rf"\bin\s*\(\s*{esc}\s*\)", r"in({value})", normalized, count=1)
     # collapse bound duplicates from least(...,N) in (N)
     normalized = re.sub(r",\d+\)\s*in\(\{value\}\)", ")in({value})", normalized)
@@ -128,10 +141,34 @@ def _looks_time_based(text: str) -> bool:
     return any(keyword in lowered for keyword in TIME_KEYWORDS)
 
 
+def extract_delay_seconds(text: str) -> float | None:
+    """Return the sleep duration the payload asks for (e.g. ``pg_sleep(1)`` -> 1.0)."""
+    lowered = text.lower()
+    if not any(keyword in lowered for keyword in TIME_KEYWORDS):
+        return None
+    for pattern, kind in _SLEEP_SECONDS_RES:
+        match = pattern.search(lowered)
+        if match is None:
+            continue
+        raw = match.group(1)
+        try:
+            if kind == "hms":
+                hours, minutes, seconds = (int(part) for part in raw.split(":"))
+                value = float(hours * 3600 + minutes * 60 + seconds)
+            else:
+                value = float(raw)
+        except ValueError:
+            continue
+        if value > 0:
+            return value
+    return None
+
+
 def extract_observations_from_text(text: str, record: HTTPRequestRecord) -> list[ProbeObservation]:
     observations: list[ProbeObservation] = []
     seen_spans: set[tuple[int, int]] = set()
     time_based = _looks_time_based(text)
+    delay = extract_delay_seconds(text)
 
     def add(obs: ProbeObservation, span: tuple[int, int]) -> None:
         if span in seen_spans:
@@ -168,6 +205,7 @@ def extract_observations_from_text(text: str, record: HTTPRequestRecord) -> list
                 target_key=normalize_target_key(match.group("full"), pos, candidate_raw),
                 request=record,
                 time_based=time_based,
+                delay_seconds=delay,
             ),
             match.span("full"),
         )
@@ -196,6 +234,7 @@ def extract_observations_from_text(text: str, record: HTTPRequestRecord) -> list
                 target_key=normalize_target_key(match.group("full"), pos, candidate_raw),
                 request=record,
                 time_based=time_based,
+                delay_seconds=delay,
             ),
             span,
         )
@@ -223,6 +262,7 @@ def extract_observations_from_text(text: str, record: HTTPRequestRecord) -> list
                 target_key=normalize_target_key(match.group("full"), pos, candidate_raw),
                 request=record,
                 time_based=time_based,
+                delay_seconds=delay,
             ),
             span,
         )
@@ -255,6 +295,7 @@ def extract_observations_from_text(text: str, record: HTTPRequestRecord) -> list
                 target_key=normalize_target_key(match.group("full"), pos, candidate_raw),
                 request=record,
                 time_based=time_based,
+                delay_seconds=delay,
             ),
             span,
         )
@@ -276,6 +317,7 @@ def extract_observations_from_text(text: str, record: HTTPRequestRecord) -> list
                 target_key=normalize_target_key(match.group("full"), None, candidate_raw),
                 request=record,
                 time_based=time_based,
+                delay_seconds=delay,
             ),
             span,
         )

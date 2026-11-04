@@ -38,6 +38,9 @@ class RawResponse:
     content_encoding: str
     body: str
     response_time: float | None
+    # True when response_time is the gap to the previous request (access logs)
+    # instead of a per-request response time (tshark http.time).
+    time_is_delta: bool = False
 
 
 @dataclass
@@ -52,6 +55,7 @@ class HTTPRequestRecord:
     response_code: int | None = None
     response_length: int | None = None
     response_time: float | None = None
+    response_time_delta: bool = False
     response_body_length: int | None = None
     response_fingerprint: str | None = None
     response_body_preview: str = ""
@@ -78,6 +82,8 @@ class ProbeObservation:
     target_key: str
     request: HTTPRequestRecord
     time_based: bool = False
+    # Seconds requested by the payload itself (sleep(3), pg_sleep(1), WAITFOR DELAY...).
+    delay_seconds: float | None = None
 
 
 @dataclass
@@ -96,6 +102,9 @@ class AnalysisResult:
     file_bytes: bytes | None = field(default=None, repr=False)
     embedded_flags: list[str] = field(default_factory=list)
     exported_path: str = ""
+    # Set when the response side carries no usable signal at all (all status codes,
+    # lengths and bodies identical, and no timing), so nothing can be inferred.
+    skipped_no_signal: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
